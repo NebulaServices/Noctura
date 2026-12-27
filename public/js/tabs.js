@@ -1,5 +1,8 @@
 (function () {
   const CACHE = "astro-tabs";
+  const PROXY_PREFIX = location.origin + "/~/scramjet/";
+  const UNDO_MS = 6000;
+  const MAX_ICON_BYTES = 100 * 1024;
 
   let dock = null;
   let panel = null;
@@ -7,6 +10,11 @@
   let count = null;
   let open = false;
   let activeId = null;
+  let pendingId = null;
+  let closed = null;
+  let closedTimer = null;
+  let renderTurn = 0;
+  let writes = Promise.resolve();
 
   const frames = () =>
     Array.from(document.querySelectorAll("iframe[data-uuid]"));
@@ -26,7 +34,10 @@
       }
     }
 
-    return data;
+    // Rewriting a cache entry moves it to the end, so order by creation time.
+    return data.sort(function (a, b) {
+      return (a.created || 0) - (b.created || 0);
+    });
   }
 
   async function saveRecord(record) {
@@ -37,6 +48,135 @@
         headers: { "Content-Type": "application/json" }
       })
     );
+  }
+
+  function whenConnected() {
+    if (window.proxyStatus === "connected") return Promise.resolve(true);
+    if (window.proxyStatus === "error") return Promise.resolve(false);
+
+    return new Promise(function (resolve) {
+      window.addEventListener("proxy:status", function onStatus(e) {
+        const state = e.detail.state;
+        if (state !== "connected" && state !== "error") return;
+        window.removeEventListener("proxy:status", onStatus);
+        resolve(state === "connected");
+      });
+    });
+  }
+
+  // Sites can set a fragment that isn't valid percent-encoding, which would
+  // make decoding the whole address throw.
+  function decodeLocation(current) {
+    const at = current.indexOf("#");
+    if (at === -1) return window.scramjet.decodeUrl(current);
+
+    let hash = current.slice(at + 1);
+    try {
+      hash = decodeURIComponent(hash);
+    } catch (e) {
+      /* keep it as the site wrote it */
+    }
+    return window.scramjet.decodeUrl(current.slice(0, at)) + "#" + hash;
+  }
+
+  // Some sites rewrite their own address and end up with it proxied twice.
+  function realAddress(current) {
+    let href = current;
+    while (href.startsWith(PROXY_PREFIX)) href = decodeLocation(href);
+    return href;
+  }
+
+  // Remember where a tab has been browsed to, so it reopens there.
+  async function syncRecord(frame) {
+    let href;
+    let title;
+
+    try {
+      const current = frame.contentWindow.location.href;
+      if (!current.startsWith(PROXY_PREFIX)) return;
+      href = realAddress(current);
+      if (!/^https?:\/\//.test(href)) return;
+      title = frame.contentDocument.title.trim() || hostOf(href);
+    } catch (e) {
+      return;
+    }
+
+    if (frame.dataset.href === href && frame.dataset.title === title) return;
+    frame.dataset.href = href;
+    frame.dataset.title = title;
+
+    await updateRecord(frame.dataset.uuid, { href: href, title: title });
+  }
+
+  // Changes to saved tabs run one at a time, so a late save can't undo a close.
+  function queueWrite(task) {
+    writes = writes.then(task).catch(function (e) {
+      console.warn("[tabs] couldn't save:", e);
+    });
+    return writes;
+  }
+
+  function updateRecord(id, changes) {
+    return queueWrite(async function () {
+      const cache = await caches.open(CACHE);
+      const saved = await cache.match("/" + id + ".json");
+      if (!saved) return;
+
+      const record = Object.assign(await saved.json(), changes);
+      await saveRecord(record);
+      updateCard(record);
+    });
+  }
+
+  function readAsDataUrl(blob) {
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // The proxy can stall on a request, so give up and try again.
+  async function fetchIcon(src) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch(src, { signal: AbortSignal.timeout(6000) });
+        const blob = await res.blob();
+        const usable =
+          res.ok &&
+          blob.type.startsWith("image/") &&
+          blob.size <= MAX_ICON_BYTES;
+        return usable ? await readAsDataUrl(blob) : "";
+      } catch (e) {
+        /* stalled or dropped */
+      }
+    }
+    return "";
+  }
+
+  // Icons are stored with the tab so the shelf can show them before the proxy
+  // is connected.
+  async function syncIcon(frame) {
+    let src;
+    let host;
+
+    try {
+      const page = frame.contentWindow.location.href;
+      if (!page.startsWith(PROXY_PREFIX)) return;
+      const address = realAddress(page);
+      host = hostOf(address);
+
+      const link = frame.contentDocument.querySelector('link[rel~="icon" i]');
+      src = (link && link.href) || new URL("/favicon.ico", address).href;
+      if (!src.startsWith(PROXY_PREFIX)) src = window.scramjet.encodeUrl(src);
+    } catch (e) {
+      return;
+    }
+
+    const icon = await fetchIcon(src);
+    if (icon && frame.isConnected)
+      await updateRecord(frame.dataset.uuid, { icon: icon, iconHost: host });
   }
 
   function headerOffset() {
@@ -60,7 +200,11 @@
     const frame = document.createElement("iframe");
     frame.classList.add("proxy-iframe", "tab-frame");
     frame.dataset.uuid = record.id;
-    frame.src = record.pHref;
+    frame.src = window.scramjet.encodeUrl(record.href);
+    frame.addEventListener("load", function () {
+      syncRecord(frame);
+      syncIcon(frame);
+    });
     placeFrame(frame);
     frame.style.display = "none";
     document.body.appendChild(frame);
@@ -72,6 +216,7 @@
   }
 
   function showFrame(id) {
+    pendingId = null;
     window.scrollTo({ top: 0, behavior: "instant" });
     setScrollLock(true);
     frames().forEach(function (frame) {
@@ -84,6 +229,7 @@
   }
 
   function hideFrames() {
+    pendingId = null;
     setScrollLock(false);
     frames().forEach(function (frame) {
       frame.style.display = "none";
@@ -93,14 +239,17 @@
   }
 
   async function openTab(url) {
+    // Throws on a malformed address, before anything is saved.
+    url = new URL(url).href;
+
     const record = {
       id:
         window.crypto && crypto.randomUUID
           ? crypto.randomUUID()
           : String(Date.now()) + Math.random().toString(16).slice(2),
-      title: new URL(url).hostname || url,
+      title: hostOf(url),
       href: url,
-      pHref: window.scramjet.encodeUrl(url)
+      created: Date.now()
     };
 
     await saveRecord(record);
@@ -118,10 +267,21 @@
     }
 
     if (!frameFor(id)) {
+      pendingId = id;
+      const connected = await whenConnected();
+      if (pendingId !== id) return;
+
+      if (!connected) {
+        pendingId = null;
+        if (window.notify)
+          window.notify.show("The proxy isn't connected.", "warning");
+        return;
+      }
+
       const record = (await getData()).find(function (r) {
         return r.id === id;
       });
-      if (!record) return;
+      if (!record || pendingId !== id) return;
       makeFrame(record);
     }
 
@@ -129,8 +289,7 @@
   }
 
   async function remove(id) {
-    const cache = await caches.open(CACHE);
-    await cache.delete("/" + id + ".json");
+    if (pendingId === id) pendingId = null;
 
     const frame = frameFor(id);
     if (frame) frame.remove();
@@ -139,7 +298,58 @@
       setScrollLock(false);
     }
 
-    render();
+    await queueWrite(async function () {
+      const cache = await caches.open(CACHE);
+      const saved = await cache.match("/" + id + ".json");
+      if (!saved) return;
+      const record = await saved.json();
+      await cache.delete("/" + id + ".json");
+      closed = record;
+    });
+
+    clearTimeout(closedTimer);
+    closedTimer = setTimeout(function () {
+      closed = null;
+      render();
+    }, UNDO_MS);
+
+    await render();
+
+    const undo = panel && panel.querySelector(".tab-undo");
+    if (undo) undo.focus({ preventScroll: true });
+  }
+
+  async function restore() {
+    if (!closed) return;
+    const record = closed;
+    closed = null;
+    clearTimeout(closedTimer);
+
+    await queueWrite(() => saveRecord(record));
+    await render();
+
+    const card = cardFor(record.id);
+    if (card) card.querySelector(".tab-main").focus({ preventScroll: true });
+  }
+
+  function newTab() {
+    const focusSearch = function () {
+      const input = document.querySelector(".home-input");
+      if (!input) return;
+      input.value = "";
+      input.focus();
+    };
+
+    setOpen(false);
+    hideFrames();
+
+    if (location.pathname === "/") {
+      focusSearch();
+      return;
+    }
+
+    window.addEventListener("router:end", focusSearch, { once: true });
+    window.router.go("/");
   }
 
   function hostOf(href) {
@@ -150,62 +360,134 @@
     }
   }
 
+  const cardFor = (id) =>
+    panel && panel.querySelector('[data-tab-id="' + id + '"]');
+
+  function fillIcon(slot, record) {
+    const letter = function () {
+      slot.textContent = hostOf(record.href).replace(/^www\./, "").charAt(0);
+    };
+
+    if (!record.icon || record.iconHost !== hostOf(record.href)) {
+      letter();
+      return;
+    }
+
+    const img = document.createElement("img");
+    img.alt = "";
+    img.onerror = letter;
+    img.src = record.icon;
+    slot.replaceChildren(img);
+  }
+
+  // Edit the card in place, since rebuilding it would drop clicks and focus.
+  function updateCard(record) {
+    const card = cardFor(record.id);
+    if (!card) return;
+
+    card.querySelector(".tab-title").textContent = record.title;
+    card.querySelector(".tab-link").textContent = hostOf(record.href);
+    card
+      .querySelector(".tab-close")
+      .setAttribute("aria-label", "Close " + record.title);
+    fillIcon(card.querySelector(".tab-icon"), record);
+  }
+
+  function makeCard(record) {
+    const card = document.createElement("div");
+    card.className = "tab-card" + (record.id === activeId ? " active" : "");
+    card.setAttribute("role", "listitem");
+    card.dataset.tabId = record.id;
+
+    const main = document.createElement("button");
+    main.type = "button";
+    main.className = "tab-main";
+
+    const icon = document.createElement("span");
+    icon.className = "tab-icon";
+    icon.setAttribute("aria-hidden", "true");
+    fillIcon(icon, record);
+
+    const text = document.createElement("span");
+    text.className = "tab-text";
+
+    const title = document.createElement("span");
+    title.className = "tab-title";
+    title.textContent = record.title;
+
+    const link = document.createElement("span");
+    link.className = "tab-link";
+    link.textContent = hostOf(record.href);
+
+    text.append(title, link);
+    main.append(icon, text);
+    main.addEventListener("click", function () {
+      activate(record.id);
+    });
+
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "tab-close";
+    close.setAttribute("aria-label", "Close " + record.title);
+    close.textContent = "×";
+    close.addEventListener("click", function () {
+      remove(record.id);
+    });
+
+    card.append(main, close);
+    return card;
+  }
+
+  function makeUndo(record) {
+    const row = document.createElement("div");
+    row.className = "tab-closed";
+    row.setAttribute("role", "listitem");
+
+    const label = document.createElement("span");
+    label.className = "tab-title";
+    label.textContent = "Closed " + record.title;
+
+    const undo = document.createElement("button");
+    undo.type = "button";
+    undo.className = "tab-undo";
+    undo.textContent = "Undo";
+    undo.setAttribute("aria-label", "Reopen " + record.title);
+    undo.addEventListener("click", restore);
+
+    row.append(label, undo);
+    return row;
+  }
+
   async function render() {
     if (!panel) return;
 
+    const turn = ++renderTurn;
     const data = await getData();
+    if (turn !== renderTurn) return;
 
     if (count) {
       count.hidden = !data.length;
       count.textContent = String(data.length);
     }
 
-    panel.innerHTML = "";
+    const rows = data.map(makeCard);
 
-    if (!data.length) {
+    // The undo row takes the closed tab's place in the list.
+    if (closed) {
+      const after = data.findIndex(function (record) {
+        return (record.created || 0) > (closed.created || 0);
+      });
+      rows.splice(after === -1 ? rows.length : after, 0, makeUndo(closed));
+    }
+
+    if (!rows.length) {
       const empty = document.createElement("div");
       empty.className = "tabs-empty";
       empty.textContent = "No tabs yet — search to open one.";
-      panel.appendChild(empty);
-      return;
+      rows.push(empty);
     }
 
-    data.forEach(function (record) {
-      const card = document.createElement("div");
-      card.className = "tab-card" + (record.id === activeId ? " active" : "");
-      card.setAttribute("role", "listitem");
-
-      const main = document.createElement("button");
-      main.type = "button";
-      main.className = "tab-main";
-
-      const title = document.createElement("span");
-      title.className = "tab-title";
-      title.textContent = record.title;
-
-      const link = document.createElement("span");
-      link.className = "tab-link";
-      link.textContent = hostOf(record.href);
-
-      main.appendChild(title);
-      main.appendChild(link);
-      main.addEventListener("click", function () {
-        activate(record.id);
-      });
-
-      const close = document.createElement("button");
-      close.type = "button";
-      close.className = "tab-close";
-      close.setAttribute("aria-label", "Close " + record.title);
-      close.textContent = "×";
-      close.addEventListener("click", function () {
-        remove(record.id);
-      });
-
-      card.appendChild(main);
-      card.appendChild(close);
-      panel.appendChild(card);
-    });
+    panel.replaceChildren(...rows);
   }
 
   function setOpen(value) {
@@ -228,6 +510,8 @@
       setOpen(!open);
     });
 
+    document.getElementById("tabs-new").addEventListener("click", newTab);
+
     document.addEventListener("pointerdown", function (e) {
       if (open && !dock.contains(e.target)) setOpen(false);
     });
@@ -235,6 +519,19 @@
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape" && open) setOpen(false);
     });
+
+    // Tab frames sit above the page, so put them away when navigating.
+    window.addEventListener("router:begin", hideFrames);
+    document.addEventListener("click", function (e) {
+      const link = e.target.closest && e.target.closest(".header a[href]");
+      if (link && link.href === location.href) hideFrames();
+    });
+
+    // Single-page sites change URL and title without firing load.
+    setInterval(function () {
+      const frame = activeId && frameFor(activeId);
+      if (frame) syncRecord(frame);
+    }, 1000);
 
     render();
   }

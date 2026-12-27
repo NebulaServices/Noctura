@@ -272,6 +272,13 @@ const themes = [
 
         if (input.value.match(/^https?:\/\//g)) {
           url = input.value;
+
+          // Chrome escapes spaces in a hostname instead of rejecting them.
+          if (!URL.canParse(url) || new URL(url).hostname.includes("%")) {
+            if (window.notify)
+              window.notify.show("That address isn't valid.", "warning");
+            return;
+          }
         } else {
           url =
             "https://www.google.com/search?q=" +
